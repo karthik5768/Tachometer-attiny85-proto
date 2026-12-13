@@ -12,9 +12,12 @@ namespace {
 
 const uint8_t TACH_PIN = 0;
 const uint8_t OLED_ADDRESS = 0x3C;
+const unsigned long BAR_MAX_RPM = 8000;
 const unsigned long HOLDOFF_US = 5000;
 const unsigned long SIGNAL_TIMEOUT_US = 500000;
 const unsigned long DISPLAY_INTERVAL_MS = 200;
+const uint8_t LABEL_SCALE = 2;
+const uint8_t DIGIT_SCALE = 3;
 
 SoftWire oledBus;
 volatile unsigned long lastSparkUs = 0;
@@ -48,9 +51,11 @@ bool sendCommandList(const uint8_t *commands, uint8_t length) {
   return oledBus.endTransmission() == 0;
 }
 
-bool setPageAndColumn(uint8_t page) {
+bool setPageAndColumn(uint8_t page, uint8_t column = 0) {
   const uint8_t commands[] = {
-      static_cast<uint8_t>(0xB0 | page), 0x00, 0x10};
+      static_cast<uint8_t>(0xB0 | page),
+      static_cast<uint8_t>(column & 0x0F),
+      static_cast<uint8_t>(0x10 | (column >> 4))};
   return sendCommandList(commands, sizeof(commands));
 }
 
@@ -83,21 +88,67 @@ uint8_t glyphColumn(char c, uint8_t column) {
   return 0;
 }
 
-bool drawText(uint8_t page, const char *text) {
-  if (!setPageAndColumn(page)) {
+bool drawProgressBar(unsigned long rpm) {
+  const uint8_t filledWidth =
+      rpm >= BAR_MAX_RPM ? 128 : (rpm * 128UL) / BAR_MAX_RPM;
+  if (!setPageAndColumn(0)) {
     return false;
   }
 
   oledBus.beginTransmission(OLED_ADDRESS);
   oledBus.write(0x40);
-  while (*text) {
-    for (uint8_t column = 0; column < 5; ++column) {
-      oledBus.write(glyphColumn(*text, column));
-    }
-    oledBus.write(0x00);
-    ++text;
+  for (uint8_t column = 0; column < 128; ++column) {
+    oledBus.write(column < filledWidth ? 0xFF : 0x55);
   }
   return oledBus.endTransmission() == 0;
+}
+
+uint8_t scaledTextWidth(uint8_t count, uint8_t scale) {
+  return (count * 6 - 1) * scale;
+}
+
+bool drawScaledTextPage(const char *text, uint8_t count, uint8_t scale,
+                        uint8_t pageOffset, uint8_t startPage,
+                        uint8_t startColumn) {
+  if (!setPageAndColumn(startPage + pageOffset, startColumn)) {
+    return false;
+  }
+
+  oledBus.beginTransmission(OLED_ADDRESS);
+  oledBus.write(0x40);
+  for (uint8_t index = 0; index < count; ++index) {
+    const char character = text[index];
+    for (uint8_t column = 0; column < 5; ++column) {
+      const uint8_t glyph = glyphColumn(character, column);
+      for (uint8_t x = 0; x < scale; ++x) {
+        uint8_t outputColumn = 0;
+        for (uint8_t row = 0; row < 8; ++row) {
+          const uint8_t glyphY = pageOffset * 8 + row;
+          if (glyphY < 7 * scale && (glyph & (1 << (glyphY / scale)))) {
+            outputColumn |= 1 << row;
+          }
+        }
+        oledBus.write(outputColumn);
+      }
+    }
+    if (index + 1 < count) {
+      for (uint8_t x = 0; x < scale; ++x) {
+        oledBus.write(0x00);
+      }
+    }
+  }
+  return oledBus.endTransmission() == 0;
+}
+
+bool drawScaledText(const char *text, uint8_t count, uint8_t scale,
+                    uint8_t startPage, uint8_t startColumn) {
+  for (uint8_t pageOffset = 0; pageOffset < scale; ++pageOffset) {
+    if (!drawScaledTextPage(text, count, scale, pageOffset, startPage,
+                            startColumn)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool beginDisplay() {
@@ -119,10 +170,13 @@ bool beginDisplay() {
       return false;
     }
   }
-  return drawText(1, "RPM");
+  const uint8_t labelWidth = scaledTextWidth(3, LABEL_SCALE);
+  return drawScaledText("RPM", 3, LABEL_SCALE, 1,
+                        (128 - labelWidth) / 2);
 }
 
 bool showRPM(unsigned long rpm) {
+  const unsigned long displayedRPM = rpm;
   char reversed[6];
   char digits[6];
   uint8_t count = 0;
@@ -134,9 +188,15 @@ bool showRPM(unsigned long rpm) {
   for (uint8_t i = 0; i < count; ++i) {
     digits[i] = reversed[count - i - 1];
   }
-  digits[count] = '\0';
 
-  return clearPage(4) && drawText(4, digits);
+  if (!drawProgressBar(displayedRPM) || !clearPage(3) || !clearPage(4) ||
+      !clearPage(5)) {
+    return false;
+  }
+
+  const uint8_t width = scaledTextWidth(count, DIGIT_SCALE);
+  const uint8_t startColumn = (128 - width) / 2;
+  return drawScaledText(digits, count, DIGIT_SCALE, 3, startColumn);
 }
 
 void onSpark() {
