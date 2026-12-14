@@ -241,7 +241,7 @@ void loop() {
   const unsigned long age = micros() - last;
   const unsigned long rpm =
       (period > 0 && age < SIGNAL_TIMEOUT_US)
-          ? (60000000UL + period / 2) / period
+          ? (60000000UL + period) / period
           : 0;
   if (displayReady) {
     displayReady = showRPM(rpm);
